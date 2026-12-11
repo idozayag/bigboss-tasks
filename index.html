@@ -192,7 +192,13 @@ input[type=number]{border:1px solid var(--line);background:var(--bg);border-radi
         </form>
       </details>
       <div id="list"></div>
-      <details class="box" id="aiBox" style="margin-top:18px">
+      <details class="box" id="shBox" style="margin-top:18px">
+        <summary>חיבור ל-Google Sheets</summary>
+        <p class="small" id="shState"></p>
+        <input type="url" id="shUrl" placeholder="להדביק כאן את הקישור מ-Apps Script (נגמר ב-exec)" autocomplete="off" aria-label="קישור לגיליון" style="margin-top:8px">
+        <div class="row wrap" style="margin-top:8px"><button class="btn" type="button" id="shSave">חבר</button><button class="btn2" type="button" id="shNow">סנכרן עכשיו</button><button class="btn2" type="button" id="shOff">נתק</button></div>
+      </details>
+      <details class="box" id="aiBox">
         <summary>צ'אט חכם עם Gemini</summary>
         <p class="small">עם מפתח חינמי מ-Google AI Studio הצ'אט מבין ניסוח חופשי. המפתח נשמר רק במכשיר הזה. ההודעות ורשימת המשימות נשלחות לגוגל, ובשכבה החינמית גוגל רשאית להשתמש בהן.</p>
         <div class="row wrap"><a class="btn2" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">להוצאת מפתח ב-AI Studio</a></div>
@@ -203,7 +209,7 @@ input[type=number]{border:1px solid var(--line);background:var(--bg);border-radi
       </details>
       <details class="box">
         <summary>גיבוי והעברה למכשיר אחר</summary>
-        <p class="small">המשימות נשמרות רק במכשיר הזה. כדי להעביר אותן, העתק את הגיבוי כאן והדבק אותו במכשיר השני.</p>
+        <p class="small">כשהאפליקציה מחוברת לגיליון, כל מכשיר מחובר רואה את אותן משימות. בלי חיבור, המשימות נשמרות רק במכשיר הזה, ואפשר להעביר אותן עם הגיבוי כאן.</p>
         <div class="row wrap"><button class="btn2" type="button" id="bkCopy">העתק גיבוי</button><span class="small" id="bkMsg"></span></div>
         <textarea class="f" id="bkText" placeholder="להדביק כאן גיבוי כדי לשחזר" style="margin-top:8px"></textarea>
         <div class="row" style="margin-top:8px"><button class="btn2" type="button" id="bkRestore">שחזר מהגיבוי</button></div>
@@ -240,16 +246,17 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const EVENT_HEX={pink:"#e67c73","":"#039be5"};
 
-/* ---------- storage: this device only ---------- */
+/* ---------- storage: this device, plus the Google Sheet when connected ---------- */
 let storageOk=true;
 function load(k){try{const v=localStorage.getItem(k);return v?JSON.parse(v):null}catch(e){storageOk=false;return null}}
 function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){storageOk=false}}
+const hadLocalTasks=Array.isArray(load("bb-tasks"));
 let cats=load("bb-cats")||window.BB_SEED.cats;
 let tasks=load("bb-tasks")||window.BB_SEED.tasks;
 let events=load("bb-events")||[];
 let msgs=load("bb-chat")||[];
 if(!Array.isArray(tasks))tasks=[];if(!Array.isArray(events))events=[];if(!Array.isArray(msgs))msgs=[];
-function persist(){save("bb-cats",cats);save("bb-tasks",tasks);save("bb-events",events);render();renderCal()}
+function persist(){save("bb-cats",cats);save("bb-tasks",tasks);save("bb-events",events);queueSheet();render();renderCal()}
 let filter="all", editing=null, mode="auto", lastDeleted=null, busy=false;
 let ai=load("bb-ai")||{};          // {key, model, models:[...]} kept on this device only
 const isDate=s=>typeof s==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&!isNaN(parse(s));
@@ -622,6 +629,101 @@ $("aiSave").addEventListener("click",async()=>{
 $("aiRemove").addEventListener("click",()=>{ai={};save("bb-ai",ai);$("aiMsg").textContent="המפתח הוסר. הצ'אט חזר לחוקים הפשוטים.";renderBrain()});
 $("aiModel").addEventListener("change",e=>{if(e.target.value){ai.model=e.target.value;save("bb-ai",ai)}});
 
+/* ---------- Google Sheets: the tasks live in the sheet, this device keeps a copy ---------- */
+/* The sheet's address is kept only on this device. Only task fields are sent, never the Gemini key. */
+const SHEET_RX=/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
+let sheet=load("bb-sheet")||{};          // {url, migrated, last}
+let sbase=load("bb-sheet-base")||{};     // id -> the task as the sheet last had it
+let sout=load("bb-sheet-out")||[];       // changes still waiting to reach the sheet
+if(!Array.isArray(sout))sout=[];
+let syncing=false, syncErr="", syncTimer=null;
+function sheetRow(t){return JSON.stringify([t.title,catOf(t.cat).name,t.due||"",t.due?(t.time||""):"",t.priority||"normal",!!t.done,t.notes||"",!!t.inCal])}
+function wire(t){return {id:t.id,title:t.title,cat:catOf(t.cat).name,due:t.due||"",time:t.due?(t.time||""):"",priority:t.priority||"normal",done:!!t.done,notes:t.notes||"",inCal:!!t.inCal,createdAt:t.createdAt||null,doneAt:t.doneAt||null}}
+function queueSheet(){
+  if(!sheet.url)return;
+  const seen={};
+  for(const t of tasks){
+    seen[t.id]=1;const s=sheetRow(t);
+    if(sbase[t.id]!==s){sbase[t.id]=s;sout=sout.filter(o=>o.id!==t.id);sout.push({op:"upsert",id:t.id,task:wire(t)})}
+  }
+  for(const id of Object.keys(sbase))if(!seen[id]){delete sbase[id];sout=sout.filter(o=>o.id!==id);sout.push({op:"delete",id})}
+  save("bb-sheet-base",sbase);save("bb-sheet-out",sout);
+  if(sout.length){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,700)}
+}
+function fromSheet(r,old){
+  let c=cats.find(x=>x.id===r.cat||x.name===r.cat);
+  if(!c&&r.cat){c={id:"c-"+r.cat,name:String(r.cat).slice(0,40),color:"#80868b"};cats.push(c);save("bb-cats",cats);renderCats()}
+  const due=isDate(r.due)?r.due:"";
+  return {id:String(r.id),title:String(r.title).slice(0,200),cat:(c||cats[0]).id,due,time:due&&isTime(r.time)?r.time:"",
+    priority:["high","normal","low"].includes(r.priority)?r.priority:"normal",done:!!r.done,
+    doneAt:r.done?(r.doneAt||(old&&old.doneAt)||Date.now()):null,notes:String(r.notes||""),inCal:!!r.inCal,
+    createdAt:r.createdAt||(old&&old.createdAt)||Date.now()};
+}
+function applyRemote(list){
+  const pend={},local={};for(const o of sout)pend[o.id]=o;for(const t of tasks)local[t.id]=t;
+  const next=[],nb={};
+  for(const r of list){if(!r||!r.id||pend[r.id])continue;const t=fromSheet(r,local[r.id]);next.push(t);nb[t.id]=sheetRow(t)}
+  for(const o of sout)if(o.op==="upsert"&&local[o.id]){next.push(local[o.id]);nb[o.id]=sbase[o.id]}
+  tasks=next;sbase=nb;save("bb-sheet-base",sbase);save("bb-tasks",tasks);
+  if(!editing){render();renderCal()}
+}
+async function callSheet(ops){
+  const r=ops.length
+    ?await fetch(sheet.url,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({ops})})
+    :await fetch(sheet.url+"?t="+Date.now());
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  let j;try{j=await r.json()}catch(e){throw new Error("reply")}
+  if(!j||!j.ok||!Array.isArray(j.tasks))throw new Error((j&&j.error)||"reply");
+  return j;
+}
+async function syncNow(){
+  if(!sheet.url||syncing)return;
+  if(!navigator.onLine){syncErr="offline";renderSync();return}
+  syncing=true;renderSync();
+  const url=sheet.url;
+  let ops=sout.slice();
+  const first=!sheet.migrated;
+  if(first)ops=[{op:"merge",tasks:hadLocalTasks||sheet.keep?tasks.map(wire):[]}].concat(ops);
+  try{
+    const res=await callSheet(ops);
+    if(sheet.url===url){
+      sout=sout.filter(o=>!ops.includes(o));save("bb-sheet-out",sout);
+      if(first)sheet.migrated=true;
+      applyRemote(res.tasks);
+      sheet.last=Date.now();save("bb-sheet",sheet);syncErr="";
+    }
+  }catch(e){syncErr=navigator.onLine?"fail":"offline"}
+  syncing=false;renderSync();
+  if(sout.length&&!syncErr){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,400)}
+}
+function connectSheet(u){
+  u=String(u||"").trim();
+  if(!SHEET_RX.test(u))return false;
+  if(u===sheet.url)return true;
+  sheet={url:u,migrated:false,keep:!!(sheet.url||hadLocalTasks)};sbase={};sout=[];
+  save("bb-sheet",sheet);save("bb-sheet-base",sbase);save("bb-sheet-out",sout);
+  syncNow();return true;
+}
+function renderSync(){
+  const t=sheet.last?new Date(sheet.last):null;
+  $("shState").textContent=!sheet.url?"לא מחובר. המשימות נשמרות רק במכשיר הזה."
+    :syncing?"מסנכרן עם הגיליון..."
+    :syncErr==="offline"?"אין אינטרנט כרגע. השינויים שמורים במכשיר ויגיעו לגיליון כשהחיבור יחזור."
+    :syncErr?"לא הצלחתי להגיע לגיליון. בדוק שהקישור נכון ושבפריסה בחרת Anyone. השינויים שמורים במכשיר."
+    :"מחובר לגיליון"+(t?". סונכרן ב-"+pad(t.getHours())+":"+pad(t.getMinutes()):"")+(sout.length?" · "+sout.length+" שינויים מחכים":"")+".";
+  $("shOff").hidden=!sheet.url;$("shNow").hidden=!sheet.url;
+}
+$("shSave").addEventListener("click",()=>{
+  const v=$("shUrl").value;
+  if(connectSheet(v)){$("shUrl").value=""}
+  else $("shState").textContent="זה לא נראה כמו הקישור הנכון. צריך את הקישור של ה-Web app, שמתחיל ב-https://script.google.com/macros/s/ ונגמר ב-exec.";
+});
+$("shNow").addEventListener("click",()=>syncNow());
+$("shOff").addEventListener("click",()=>{sheet={};sbase={};sout=[];save("bb-sheet",sheet);save("bb-sheet-base",sbase);save("bb-sheet-out",sout);syncErr="";renderSync()});
+window.addEventListener("online",()=>syncNow());
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!editing)syncNow()});
+setInterval(()=>{if(!document.hidden&&!editing&&!busy)syncNow()},90000);
+
 /* ---------- backup ---------- */
 $("bkCopy").addEventListener("click",async()=>{
   const txt=JSON.stringify({v:1,cats,tasks,events});$("bkText").value=txt;
@@ -647,7 +749,9 @@ function renderCal(){
 $("cal").addEventListener("click",e=>{const b=e.target.closest("[data-evdel]");if(!b)return;events=events.filter(ev=>ev.id!==b.dataset.evdel);persist()});
 
 /* ---------- boot ---------- */
-renderCats();render();renderCal();renderChat();renderBrain();renderWeekly();showTab(location.hash.slice(1)||"chat");
+{const m=location.hash.match(/^#sheet=(.+)$/);if(m){let u="";try{u=decodeURIComponent(m[1])}catch(e){}history.replaceState(null,"","#board");if(connectSheet(u))$("shBox").open=true}}
+renderCats();render();renderCal();renderChat();renderBrain();renderWeekly();renderSync();showTab(location.hash.slice(1)||"chat");
+syncNow();
 setInterval(()=>{if(!editing&&!document.hidden)render()},60000);
 if("serviceWorker" in navigator&&location.protocol==="https:")navigator.serviceWorker.register("sw.js").catch(()=>{});
 </script>
